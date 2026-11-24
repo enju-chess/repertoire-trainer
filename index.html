@@ -1273,10 +1273,29 @@ function updForm(rep) {
     (u.err ? '<p class="err" style="margin:0">' + esc(u.err) + '</p>' : '') +
     '<div class="row"><button type="submit" class="btn primary small">この内容で更新</button></div></form>';
 }
+// which games pass through a position (moves out of it, or a move into it)
+function posGames(rep, key) {
+  const d = data(rep);
+  if (!d.posGames) {
+    const pg = d.posGames = {};
+    const add = (k, gs) => { const s = pg[k] || (pg[k] = new Set()); (gs || [0]).forEach(g => s.add(g)); };
+    for (const [k, n] of Object.entries(d.graph.nodes)) for (const mv of Object.values(n.moves)) { add(k, mv.games); add(mv.to, mv.games); }
+  }
+  return d.posGames[key] || new Set();
+}
 function marksView() {
   const rows = [];
+  const fRep = S.markRep && curRep(S.markRep) ? curRep(S.markRep) : null;
+  const fg = fRep ? data(fRep).graph.gameInfo : [];
+  const gi = fRep && S.markGame && S.markGame.rep === fRep.id ? fg.findIndex(x => x.id === S.markGame.id) : -1;
+  const nMarks = (rep, g) => Object.keys(rep.marks || {}).filter(k => g < 0 || posGames(rep, k).has(g)).length;
+  const filters = S.reps.length ? '<div class="field"><label for="mark-rep">レパートリー</label><select id="mark-rep"><option value="">すべてのレパートリー</option>' +
+      S.reps.map(r => '<option value="' + r.id + '"' + (fRep && r.id === fRep.id ? ' selected' : '') + '>' + esc(r.name) + '（' + nMarks(r, -1) + '）</option>').join('') + '</select></div>' +
+    (fRep && fg.length > 1 ? '<div class="field"><label for="mark-game">ゲーム</label><select id="mark-game"><option value="">すべてのゲーム</option>' +
+      fg.map((x, i) => '<option value="' + esc(x.id) + '"' + (gi === i ? ' selected' : '') + '>' + esc(gameLabel(x)) + '（' + nMarks(fRep, i) + '）</option>').join('') + '</select></div>' : '') : '';
   for (const rep of S.reps) {
-    const ms = Object.entries(rep.marks || {}).filter(([, m]) => !S.onlyOpen || !m.done).sort((a, b) => b[1].created - a[1].created);
+    if (fRep && rep !== fRep) continue;
+    const ms = Object.entries(rep.marks || {}).filter(([k, m]) => (!S.onlyOpen || !m.done) && (gi < 0 || posGames(rep, k).has(gi))).sort((a, b) => b[1].created - a[1].created);
     if (!ms.length) continue;
     rows.push('<h2>' + esc(rep.name) + '</h2>');
     for (const [key, m] of ms) {
@@ -1293,8 +1312,8 @@ function marksView() {
   }
   const total = S.reps.reduce((n, r) => n + Object.values(r.marks || {}).length, 0);
   if (!total) return '<div class="empty"><h2>見直しリストは空です</h2><p>練習中に「☆ 後で見直す」を押すと、その局面がここに並びます。本のページや動画の時間をメモしておけます。</p></div>';
-  return '<section class="stack"><div class="row"><button class="btn small' + (S.onlyOpen ? ' primary' : '') + '" data-act="onlyopen">未確認だけ表示</button></div>' +
-    (rows.length ? rows.join('') : '<p class="note">未確認の局面はありません。</p>') + '</section>';
+  return '<section class="stack">' + filters + '<div class="row"><button class="btn small' + (S.onlyOpen ? ' primary' : '') + '" data-act="onlyopen">未確認だけ表示</button></div>' +
+    (rows.length ? rows.join('') : '<p class="note">' + (S.onlyOpen ? '未確認の局面はありません。' : 'この範囲に見直しの局面はありません。') + '</p>') + '</section>';
 }
 function repsView() {
   const im = S.imp;
@@ -1623,6 +1642,8 @@ document.addEventListener('change', e => {
     rd.onload = () => { S.upd.pgn = String(rd.result); S.upd.err = ''; render(); };
     rd.readAsText(f); return;
   }
+  if (e.target.id === 'mark-rep') { S.markRep = e.target.value || null; S.markGame = null; S.openMark = null; render(); window.scrollTo(0, 0); }
+  if (e.target.id === 'mark-game') { S.markGame = e.target.value ? { rep: S.markRep, id: e.target.value } : null; S.openMark = null; render(); window.scrollTo(0, 0); }
   if (e.target.id === 'roles-rep') { S.rolesRep = e.target.value; S.openPos = null; render(); }
   if (e.target.id === 'roles-game') { S.rolesGame = e.target.value ? { rep: S.rolesRep, id: e.target.value } : null; S.openPos = null; S.onlyFlag = false; render(); window.scrollTo(0, 0); }
   if (e.target.id === 'imp-file') {
