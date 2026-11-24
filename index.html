@@ -1327,11 +1327,16 @@ function rolesView() {
   const rep = curRep(S.rolesRep) || S.reps[0];
   S.rolesRep = rep.id;
   const g = data(rep).graph;
-  let pos = choicePositions(rep, g);
+  const gis = g.gameInfo.length > 1 ? g.gameInfo : [];
+  let rg = S.rolesGame && S.rolesGame.rep === rep.id ? g.gameInfo.findIndex(x => x.id === S.rolesGame.id) : -1;
+  const inGame = mv => rg < 0 || (mv.games || [0]).includes(rg);
+  let pos = choicePositions(rep, g).filter(p => Object.values(p.node.moves).some(inGame));
   const nFlag = pos.filter(p => p.flagged).length;
   if (S.onlyFlag) pos = pos.filter(p => p.flagged);
   const sel = '<div class="field"><label for="roles-rep">レパートリー</label><select id="roles-rep">' +
-    S.reps.map(r => '<option value="' + r.id + '"' + (r.id === rep.id ? ' selected' : '') + '>' + esc(r.name) + '</option>').join('') + '</select></div>';
+    S.reps.map(r => '<option value="' + r.id + '"' + (r.id === rep.id ? ' selected' : '') + '>' + esc(r.name) + '</option>').join('') + '</select></div>' +
+    (gis.length ? '<div class="field"><label for="roles-game">ゲーム</label><select id="roles-game"><option value="">すべてのゲーム</option>' +
+      gis.map((x, i) => '<option value="' + esc(x.id) + '"' + (rg === i ? ' selected' : '') + '>' + esc(gameLabel(x)) + (x.skip ? '（練習しない）' : '') + '</option>').join('') + '</select></div>' : '');
   const intro = '<p class="note" style="margin:0">自分の手番で複数の手を用意している局面と、悪手を入れている局面の一覧です。役割を切り替えると出題に反映されます。</p>' +
     '<div class="row"><button class="btn small' + (S.onlyFlag ? ' primary' : '') + '" data-act="onlyflag">要確認だけ表示（' + nFlag + '）</button></div>';
   const items = pos.map(({ key, node, flagged }) => {
@@ -1342,6 +1347,7 @@ function rolesView() {
       const r = roleOf(rep, g, key, k);
       return '<span class="mv-san">' + esc(mv.san) + '</span><div class="seg" role="group" aria-label="' + esc(mv.san) + 'の役割">' +
         ['main', 'alt', 'bad'].map(x => '<button class="' + x + '" data-act="role" data-pos="' + esc(key) + '" data-k="' + esc(k) + '" data-r="' + x + '" aria-pressed="' + (r === x) + '">' + ROLE[x] + '</button>').join('') + '</div>' +
+        (inGame(mv) ? '' : '<span class="mv-cm">別のゲームの手</span>') +
         (cmtOf(rep, key, k) ? '<span class="mv-cm">' + esc(cmtOf(rep, key, k)) + '</span>' : '');
     }).join('');
     const open = S.openPos === key;
@@ -1618,6 +1624,7 @@ document.addEventListener('change', e => {
     rd.readAsText(f); return;
   }
   if (e.target.id === 'roles-rep') { S.rolesRep = e.target.value; S.openPos = null; render(); }
+  if (e.target.id === 'roles-game') { S.rolesGame = e.target.value ? { rep: S.rolesRep, id: e.target.value } : null; S.openPos = null; S.onlyFlag = false; render(); window.scrollTo(0, 0); }
   if (e.target.id === 'imp-file') {
     const f = e.target.files && e.target.files[0]; if (!f) return;
     const rd = new FileReader();
