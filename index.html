@@ -187,7 +187,7 @@ h2 { font-family: var(--font-display); font-weight: 800; font-size: 18px; margin
 /* form */
 .field { display: flex; flex-direction: column; gap: 4px; }
 .field label { font-size: 12px; font-weight: 700; color: var(--muted); }
-input[type=text], textarea, select { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; width: 100%; }
+input[type=text], input[type=password], textarea, select { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; width: 100%; }
 textarea { font-family: var(--font-mono); font-size: 12.5px; min-height: 140px; resize: vertical; }
 .form { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; display: flex; flex-direction: column; gap: 12px; }
 .legend { display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; font-size: 13px; align-items: center; }
@@ -627,12 +627,16 @@ async function loadReps(p) {
   if (db) { const s = await db.collection('players/' + p + '/reps').get(); return s.docs.map(d => clone(d.data())); }
   return LS.get('rt.reps.' + p) || mem['reps.' + p] || [];
 }
-async function putRep(p, rep) {
+async function putRep(p, rep, quiet) {
   if (db) return db.doc('players/' + p + '/reps/' + rep.id).set(clone(rep));
-  const all = (LS.get('rt.reps.' + p) || mem['reps.' + p] || []).filter(r => r.id !== rep.id).concat([rep]);
+  const cur = LS.get('rt.reps.' + p) || mem['reps.' + p] || [];
+  if (!quiet) stampRep(rep, cur.find(r => r.id === rep.id));
+  const all = cur.filter(r => r.id !== rep.id).concat([rep]);
   if (!LS.set('rt.reps.' + p, all)) mem['reps.' + p] = all;
+  if (!quiet) syncSoon();
 }
-async function removeRep(p, id) {
+async function removeRep(p, id, quiet) {
+  if (!db && !quiet) { const t = tombs(p); t[id] = Date.now(); LS.set('rt.tomb.' + p, t); syncSoon(); }
   if (db) { await db.doc('players/' + p + '/reps/' + id).delete(); await db.doc('players/' + p + '/progress/' + id).delete(); return; }
   const all = (LS.get('rt.reps.' + p) || mem['reps.' + p] || []).filter(r => r.id !== id);
   if (!LS.set('rt.reps.' + p, all)) mem['reps.' + p] = all;
@@ -642,9 +646,10 @@ async function loadProg(p, id) {
   if (db) { const s = await db.doc('players/' + p + '/progress/' + id).get(); return s.exists ? clone(s.data().items || {}) : {}; }
   return LS.get('rt.prog.' + p + '.' + id) || mem['prog.' + p + '.' + id] || {};
 }
-async function putProg(p, id, items) {
+async function putProg(p, id, items, quiet) {
   if (db) return db.doc('players/' + p + '/progress/' + id).set({ items: clone(items) });
   if (!LS.set('rt.prog.' + p + '.' + id, items)) mem['prog.' + p + '.' + id] = items;
+  if (!quiet) syncSoon();
 }
 
 async function loadPlayer() {
@@ -1339,7 +1344,7 @@ function repsView() {
     '<div class="legend"><span class="chip r-main">本線</span><span>最初の変化（記号なし）、または <code>!</code></span><span class="chip r-alt">別解</span><span><code>!?</code>、または2番目以降の変化（記号なし。要確認として表示）</span><span class="chip r-bad">悪手</span><span><code>?</code> <code>?!</code> <code>??</code> ―― 出題では指したら不正解</span></div>' +
     (im.err ? '<p class="err" style="margin:0">' + esc(im.err) + '</p>' : '') +
     (im.ok ? '<p class="msg ok" style="margin:0">' + esc(im.ok) + '</p>' : '') +
-    '<div class="row"><button type="submit" class="btn primary">登録する</button></div></form>' + syncPanel() + '</section>';
+    '<div class="row"><button type="submit" class="btn primary">登録する</button></div></form>' + syncSettings() + syncPanel() + '</section>';
 }
 function rolesView() {
   if (!S.reps.length) return emptyState();
@@ -1482,6 +1487,131 @@ async function runImport(text) {
   render();
 }
 
+// ---- sync between devices (optional) ----
+// Every device keeps its own full copy and works offline. When online, it pulls the shared copy from the
+// Worker in sync-worker/, merges it with its own, and pushes the result. The merge is order-independent,
+// so a device that was offline (or two devices syncing at once) simply converges on the next sync.
+const SYNC_FIELDS = ['name', 'side', 'pgn', 'roles', 'known', 'comments', 'marks', 'startMoves', 'skip'];
+const SYNC = { busy: false, state: 'idle', err: '', timer: null, retry: null, form: { url: '', token: '' } };
+const stable = o => JSON.stringify(o, (k, v) => (v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map(x => [x, v[x]])) : v));
+const syncCfg = () => { const c = LS.get('rt.sync'); return c && c.url && c.token ? c : null; };
+const tombs = p => LS.get('rt.tomb.' + p) || {};
+const tsOf = (r, f) => (r.ts && r.ts[f]) || r.updated || 0;
+// remember when each part of a repertoire last changed, so the newer edit wins when two devices differ
+function stampRep(rep, prev) {
+  const now = Date.now(); rep.ts = rep.ts || {};
+  for (const f of SYNC_FIELDS) {
+    if (!prev || stable(prev[f]) !== stable(rep[f])) rep.ts[f] = now;
+    else if (!rep.ts[f]) rep.ts[f] = (prev.ts && prev.ts[f]) || rep.updated || now;
+  }
+}
+function syncSoon() {
+  clearTimeout(SYNC.timer);
+  if (syncCfg()) SYNC.timer = setTimeout(() => syncNow(false), 4000);
+}
+function localSnap(p) {
+  const progress = {}; for (const r of S.reps) progress[r.id] = S.progress[r.id] || {};
+  return { app: 'repertoire-trainer', format: 2, reps: S.reps.map(clone), progress, tomb: tombs(p) };
+}
+const repCore = r => { const c = clone(r); delete c.updated; return c; };
+const snapSig = sn => stable({ reps: (sn.reps || []).map(repCore).sort((a, b) => (a.id < b.id ? -1 : 1)), progress: sn.progress || {}, tomb: sn.tomb || {} });
+function mergeRep(a, b) {
+  const out = clone(a.updated >= b.updated ? a : b); out.ts = {};
+  for (const f of SYNC_FIELDS) {
+    const ta = tsOf(a, f), tb = tsOf(b, f);
+    const src = tb > ta || (tb === ta && stable(b[f]) > stable(a[f])) ? b : a;
+    if (src[f] === undefined) delete out[f]; else out[f] = clone(src[f]);
+    out.ts[f] = Math.max(ta, tb);
+  }
+  out.created = Math.min(a.created || Infinity, b.created || Infinity);
+  if (!isFinite(out.created)) out.created = Date.now();
+  out.updated = Math.max(a.updated || 0, b.updated || 0);
+  return out;
+}
+function validRemote(r) { return r && typeof r.id === 'string' && typeof r.pgn === 'string' && (r.side === 'w' || r.side === 'b'); }
+function mergeSnap(local, remote) {
+  const tomb = Object.assign({}, remote.tomb || {});
+  for (const [k, v] of Object.entries(local.tomb || {})) tomb[k] = Math.max(tomb[k] || 0, v);
+  const rr = new Map((remote.reps || []).filter(validRemote).map(r => [r.id, r])), lr = new Map(local.reps.map(r => [r.id, r]));
+  const reps = [], progress = {};
+  for (const id of new Set([...rr.keys(), ...lr.keys()])) {
+    if (tomb[id]) continue;
+    const a = lr.get(id), b = rr.get(id);
+    reps.push(a && b ? mergeRep(a, b) : clone(a || b));
+    progress[id] = mergeProg((local.progress || {})[id], (remote.progress || {})[id]);
+  }
+  return { app: 'repertoire-trainer', format: 2, reps, progress, tomb };
+}
+async function applySnap(p, merged, local) {
+  const lr = new Map(local.reps.map(r => [r.id, r])); let changed = false;
+  for (const l of local.reps) {
+    if (merged.reps.some(r => r.id === l.id)) continue;
+    await removeRep(p, l.id, true); S.reps = S.reps.filter(r => r.id !== l.id); delete S.progress[l.id]; delete S.cache[l.id]; changed = true;
+  }
+  for (const r of merged.reps) {
+    const l = lr.get(r.id), mp = merged.progress[r.id] || {};
+    if (!l || stable(repCore(l)) !== stable(repCore(r))) {
+      r.updated = Date.now(); await putRep(p, r, true);
+      S.reps = S.reps.filter(x => x.id !== r.id).concat([r]); delete S.cache[r.id]; changed = true;
+    }
+    if (stable((local.progress || {})[r.id] || {}) !== stable(mp)) { await putProg(p, r.id, mp, true); S.progress[r.id] = mp; changed = true; }
+  }
+  S.reps.sort((a, b) => (a.created || 0) - (b.created || 0));
+  return changed;
+}
+function syncStatusHTML() {
+  const cfg = syncCfg(); if (!cfg) return '';
+  const last = LS.get('rt.sync.last');
+  if (SYNC.state === 'busy') return '<span class="note">同期しています…</span>';
+  if (SYNC.err) return '<span class="err">' + esc(SYNC.err) + '</span>';
+  if (SYNC.state === 'offline') return '<span class="note">ネットにつながっていないため、同期は後で行います。' + (last ? '（最後の同期 ' + new Date(last).toLocaleString('ja-JP') + '）' : '') + '</span>';
+  return '<span class="note">' + (last ? '最後の同期 ' + new Date(last).toLocaleString('ja-JP') : 'まだ同期していません') + '</span>';
+}
+function syncStatusRefresh() { const el = document.getElementById('sync-status'); if (el) el.innerHTML = syncStatusHTML(); }
+async function syncNow(manual) {
+  const cfg = syncCfg(); if (!cfg || SYNC.busy) return;
+  clearTimeout(SYNC.retry);
+  if (S.drill || S.loading) { SYNC.retry = setTimeout(() => syncNow(false), 15000); return; }   // never swap data under a running drill
+  const p = S.player; SYNC.busy = true; SYNC.err = ''; SYNC.state = 'busy'; syncStatusRefresh();
+  const url = cfg.url.replace(/\/+$/, '') + '/v1/' + encodeURIComponent(p), head = { Authorization: 'Bearer ' + cfg.token };
+  const call = async (init) => { const ac = new AbortController(), t = setTimeout(() => ac.abort(), 20000); try { return await fetch(url, Object.assign({ signal: ac.signal, cache: 'no-store' }, init)); } finally { clearTimeout(t); } };
+  try {
+    const res = await call({ headers: head });
+    if (res.status === 401) throw new Error('合言葉が違います。設定をやり直してください。');
+    if (res.status === 500 || res.status === 404) throw new Error('サーバー側の設定が足りないようです（URL、KV、合言葉を確認してください）。');
+    if (!res.ok) throw new Error('サーバーが応答しませんでした（HTTP ' + res.status + '）。');
+    const remote = await res.json();
+    if (S.player !== p || S.drill) { SYNC.busy = false; SYNC.state = 'idle'; return syncNow(false); }
+    const local = localSnap(p), merged = mergeSnap(local, remote && typeof remote === 'object' ? remote : {});
+    const changed = await applySnap(p, merged, local);
+    if (snapSig(merged) !== snapSig(remote && remote.reps ? remote : {})) {
+      const put = await call({ method: 'PUT', headers: Object.assign({ 'Content-Type': 'application/json' }, head), body: JSON.stringify(Object.assign({ exported: Date.now() }, merged)) });
+      if (!put.ok) throw new Error('サーバーに保存できませんでした（HTTP ' + put.status + '）。');
+    }
+    LS.set('rt.sync.last', Date.now()); SYNC.state = 'idle';
+    if (changed && S.player === p) { const ae = document.activeElement; if (!(ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName))) render(); }
+  } catch (e) {
+    const offline = navigator.onLine === false || (e && (e.name === 'TypeError' || e.name === 'AbortError'));
+    if (offline) { SYNC.state = 'offline'; SYNC.err = ''; if (manual && navigator.onLine !== false) SYNC.err = 'サーバーに接続できませんでした。URLを確認してください。'; }
+    else { SYNC.state = 'error'; SYNC.err = e.message || String(e); }
+  }
+  SYNC.busy = false; syncStatusRefresh();
+}
+function syncSettings() {
+  const cfg = syncCfg(), f = SYNC.form;
+  const lead = '複数の端末で、PGNと学習記録を自動でそろえます。ネットにつながったときに同期し、つながらない間はそれぞれの端末で今までどおり使えます。';
+  if (cfg) {
+    return '<section class="form"><h2>端末間の同期</h2><p class="note" style="margin:0">' + lead + '</p>' +
+      '<p class="note" style="margin:0">同期先：' + esc(cfg.url) + '</p><div id="sync-status">' + syncStatusHTML() + '</div>' +
+      '<div class="row"><button class="btn primary small" data-act="syncnow">今すぐ同期</button><button class="btn small ghost" data-act="syncoff">同期をやめる</button></div></section>';
+  }
+  return '<section class="form"><h2>端末間の同期</h2><p class="note" style="margin:0">' + lead + ' 使うには、同期用のサーバーのURLと合言葉を、すべての端末に同じものを入れます。</p>' +
+    '<div class="field"><label for="sync-url">サーバーのURL</label><input type="text" id="sync-url" value="' + esc(f.url) + '" placeholder="https://rt-sync.○○.workers.dev" autocomplete="off" autocapitalize="off"></div>' +
+    '<div class="field"><label for="sync-token">合言葉</label><input type="password" id="sync-token" value="' + esc(f.token) + '" autocomplete="off" autocapitalize="off"></div>' +
+    (SYNC.err ? '<p class="err" style="margin:0">' + esc(SYNC.err) + '</p>' : '') +
+    '<div class="row"><button class="btn primary small" data-act="syncsave">設定して同期</button></div></section>';
+}
+
 // ---- actions ----
 async function addRep(name, side, pgn) {
   const rep = { id: 'r' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), name, side, pgn, roles: {}, created: Date.now(), updated: Date.now() };
@@ -1496,7 +1626,7 @@ document.addEventListener('click', async e => {
   const a = el.dataset.act;
   if (a.startsWith('ana-') && anaClick(a, el)) return;
   if (a === 'sq') return onSquare(+el.dataset.sq);
-  if (a === 'player') { if (S.player === el.dataset.p) return; stopEngine(); S.player = el.dataset.p; LS.set('rt.player', S.player); S.drill = null; S.tab = 'home'; S.cache = {}; S.rolesRep = null; return loadPlayer(); }
+  if (a === 'player') { if (S.player === el.dataset.p) return; stopEngine(); S.player = el.dataset.p; LS.set('rt.player', S.player); S.drill = null; S.tab = 'home'; S.cache = {}; S.rolesRep = null; return loadPlayer().then(() => syncNow(false)); }
   if (a === 'tab') { stopEngine(); S.tab = el.dataset.t; S.notice = ''; S.confirmDel = null; if (S.tab !== 'drill') S.drill = null; render(); window.scrollTo(0, 0); return; }
   if (a === 'drill') return startDrill(el.dataset.id, el.dataset.m);
   if (a === 'quit') { stopEngine(); S.drill = null; S.tab = 'home'; render(); return; }
@@ -1521,6 +1651,13 @@ document.addEventListener('click', async e => {
     catch (err) { S.notice = '削除できませんでした（' + (err.code || err.message) + '）'; }
     render(); return;
   }
+  if (a === 'syncsave') {
+    const u = SYNC.form.url.trim().replace(/\/+$/, ''), t = SYNC.form.token.trim();
+    if (!/^https:\/\/[^\s/]+/.test(u) || !t) { SYNC.err = 'URL（https:// から）と合言葉の両方を入れてください。'; render(); return; }
+    LS.set('rt.sync', { url: u, token: t }); SYNC.form = { url: '', token: '' }; SYNC.err = ''; SYNC.state = 'idle'; render(); syncNow(true); return;
+  }
+  if (a === 'syncnow') { syncNow(true); return; }
+  if (a === 'syncoff') { LS.set('rt.sync', null); LS.set('rt.sync.last', null); SYNC.err = ''; SYNC.state = 'idle'; clearTimeout(SYNC.timer); render(); return; }
   if (a === 'look') { S.look[el.dataset.k] = el.dataset.v; LS.set('rt.look', S.look); render(); return; }
   if (a === 'cedit') { const d = S.drill, i = +el.dataset.i; S.cedit = { i, text: d.played[i].comment || '' }; render(); const t = document.getElementById('cedit-text'); if (t && t.focus) t.focus(); return; }
   if (a === 'ccancel') { S.cedit = null; render(); return; }
@@ -1605,6 +1742,8 @@ document.addEventListener('input', e => {
   if (e.target.id === 'imp-pgn') S.imp.pgn = e.target.value;
   if (e.target.id === 'upd-pgn') S.upd.pgn = e.target.value;
   if (e.target.id === 'sync-text') S.sync.paste = e.target.value;
+  if (e.target.id === 'sync-url') SYNC.form.url = e.target.value;
+  if (e.target.id === 'sync-token') SYNC.form.token = e.target.value;
   if (e.target.id === 'cedit-text' && S.cedit) S.cedit.text = e.target.value;
   if (e.target.id === 'medit-text' && S.medit) S.medit.text = e.target.value;
 });
@@ -1688,7 +1827,9 @@ document.addEventListener('submit', async e => {
 });
 
 render();
-initStore().then(loadPlayer);
+initStore().then(loadPlayer).then(() => syncNow(false));
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') syncNow(false); });
+window.addEventListener('online', () => syncNow(false));
 try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) {}
 if ('serviceWorker' in navigator) {
   S.offlineReady = !!navigator.serviceWorker.controller || null;
