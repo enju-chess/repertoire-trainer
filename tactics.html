@@ -186,7 +186,7 @@ h2 { font-family: var(--font-display); font-weight: 800; font-size: 18px; margin
 /* form */
 .field { display: flex; flex-direction: column; gap: 4px; }
 .field label { font-size: 12px; font-weight: 700; color: var(--muted); }
-input[type=text], textarea, select { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; width: 100%; }
+input[type=text], input[type=password], textarea, select { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; width: 100%; }
 textarea { font-family: var(--font-mono); font-size: 12.5px; min-height: 140px; resize: vertical; }
 .form { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; display: flex; flex-direction: column; gap: 12px; }
 .legend { display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; font-size: 13px; align-items: center; }
@@ -477,9 +477,9 @@ const S = {
 const progKey = () => 'tt.prog.' + S.player;
 function loadProg() {
   S.prog = LS.get(progKey()) || { sets: {}, last: {}, marks: {} };
-  S.prog.sets = S.prog.sets || {}; S.prog.last = S.prog.last || {}; S.prog.marks = S.prog.marks || {};
+  S.prog.sets = S.prog.sets || {}; S.prog.last = S.prog.last || {}; S.prog.marks = S.prog.marks || {}; S.prog.mtomb = S.prog.mtomb || {};
 }
-function saveProg() { if (!LS.set(progKey(), S.prog)) S.notice = '記録を保存できませんでした。端末の空き容量を確認してください。'; }
+function saveProg(quiet) { if (!LS.set(progKey(), S.prog)) S.notice = '記録を保存できませんでした。端末の空き容量を確認してください。'; else if (!quiet) syncSoon(); }
 const setById = id => S.data.sets.find(s => s.id === id);
 const pzById = {};
 function shuffle(a) { a = a.slice(); for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; }
@@ -897,7 +897,7 @@ function dataView() {
     return '<h2>' + esc(set.name) + '</h2><div class="moves">' + st.hist.map(h => h.cycle + '周目：正解率 ' + pct(h.ok, h.total) + '、平均 ' + fmtSec(h.avg) + '（' + new Date(h.done).toLocaleDateString('ja-JP') + '）').join('<br>') + '</div>';
   }).join('') : '';
   return '<section class="stack">' + (hist ? '<section class="stack">' + hist + '</section>' : '<p class="note">周回を終えると、ここに周ごとの成績が並びます。</p>') +
-    '<section class="form"><h2>記録のバックアップ</h2><p class="note" style="margin:0">記録はこのiPhoneの中にだけあります。ときどき書き出しておくと、機種変更やアプリの削除のときに戻せます。対象は今選んでいる人（' + esc(who) + '）です。</p>' +
+    syncSettings() + '<section class="form"><h2>記録のバックアップ</h2><p class="note" style="margin:0">記録はこのiPhoneの中にだけあります。ときどき書き出しておくと、機種変更やアプリの削除のときに戻せます。対象は今選んでいる人（' + esc(who) + '）です。</p>' +
     '<div class="row"><button class="btn primary small" data-act="exportfile">ファイルに書き出す</button><button class="btn small" data-act="exportcopy">コピーする</button>' +
     '<span class="btn small filebtn">ファイルを読み込む<input type="file" id="sync-file"></span></div>' +
     '<details' + (x.paste ? ' open' : '') + '><summary class="note" style="cursor:pointer">コピーした内容を貼り付けて読み込む</summary><div class="stack" style="margin-top:8px"><textarea id="sync-text">' + esc(x.paste || '') + '</textarea><div class="row"><button class="btn small" data-act="importtext">貼り付けた内容を読み込む</button></div></div></details>' +
@@ -919,6 +919,89 @@ function render() {
   else if (S.tab === 'data') body = dataView();
   else body = homeView();
   const y = window.scrollY; app.innerHTML = header() + body; window.scrollTo(0, y);
+}
+
+// ---- sync between devices (optional) ----
+// Same idea as the repertoire app: each device keeps a full copy, and when online it merges with the shared
+// copy kept in the Worker (the same URL and passphrase as the repertoire app) and pushes the result back.
+// The data is stored under the name "tactics-<player>", wrapped in the format the Worker already accepts.
+const SYNC = { busy: false, state: 'idle', err: '', timer: null, retry: null, form: { url: '', token: '' } };
+const stable = o => JSON.stringify(o, (k, v) => (v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map(x => [x, v[x]])) : v));
+const syncCfg = () => { const c = LS.get('rt.sync'); return c && c.url && c.token ? c : null; };
+function syncSoon() { clearTimeout(SYNC.timer); if (syncCfg()) SYNC.timer = setTimeout(() => syncNow(false), 4000); }
+function mergeSet(x, y) {
+  if (!x || !y) return clone(x || y);
+  const rank = t => (t.cycle || 1) * 1e6 + Object.keys(t.cur || {}).length;
+  const [base, other] = rank(x) >= rank(y) ? [x, y] : [y, x], out = clone(base);
+  if ((base.cycle || 1) === (other.cycle || 1)) out.cur = Object.assign({}, other.cur || {}, base.cur || {});
+  if ((other.hist || []).length > (out.hist || []).length) out.hist = clone(other.hist);
+  return out;
+}
+function mergeTProg(a, b) {
+  const ra = a.resetAt || 0, rb = b.resetAt || 0;
+  if (ra !== rb) return clone(ra > rb ? a : b);          // a reset on one device wins over older records elsewhere
+  const out = { sets: {}, last: {}, marks: {}, mtomb: {} }; if (ra) out.resetAt = ra;
+  for (const src of [a, b]) for (const [id, r] of Object.entries(src.last || {})) { const c = out.last[id]; if (!c || (r.at || 0) > (c.at || 0)) out.last[id] = clone(r); }
+  const mu = m => m.u || m.created || 0, mk = {};
+  for (const src of [a, b]) for (const [id, t] of Object.entries(src.mtomb || {})) out.mtomb[id] = Math.max(out.mtomb[id] || 0, t);
+  for (const src of [a, b]) for (const [id, m] of Object.entries(src.marks || {})) { if (!mk[id] || mu(m) > mu(mk[id])) mk[id] = clone(m); }
+  for (const [id, m] of Object.entries(mk)) if ((out.mtomb[id] || 0) < mu(m)) out.marks[id] = m;
+  for (const sid of new Set([...Object.keys(a.sets || {}), ...Object.keys(b.sets || {})])) out.sets[sid] = mergeSet((a.sets || {})[sid], (b.sets || {})[sid]);
+  return out;
+}
+function syncStatusHTML() {
+  const cfg = syncCfg(); if (!cfg) return '';
+  const last = LS.get('tt.sync.last');
+  if (SYNC.state === 'busy') return '<span class="note">同期しています…</span>';
+  if (SYNC.err) return '<span class="err">' + esc(SYNC.err) + '</span>';
+  if (SYNC.state === 'offline') return '<span class="note">ネットにつながっていないため、同期は後で行います。' + (last ? '（最後の同期 ' + new Date(last).toLocaleString('ja-JP') + '）' : '') + '</span>';
+  return '<span class="note">' + (last ? '最後の同期 ' + new Date(last).toLocaleString('ja-JP') : 'まだ同期していません') + '</span>';
+}
+function syncStatusRefresh() { const el = document.getElementById('sync-status'); if (el) el.innerHTML = syncStatusHTML(); }
+async function syncNow(manual) {
+  const cfg = syncCfg(); if (!cfg || SYNC.busy) return;
+  clearTimeout(SYNC.retry);
+  if (S.run && S.run.state !== 'done' && S.run.state !== 'end') { SYNC.retry = setTimeout(() => syncNow(false), 15000); return; }
+  const p = S.player; SYNC.busy = true; SYNC.err = ''; SYNC.state = 'busy'; syncStatusRefresh();
+  const url = cfg.url.replace(/\/+$/, '') + '/v1/tactics-' + encodeURIComponent(p), head = { Authorization: 'Bearer ' + cfg.token };
+  const call = async init => { const ac = new AbortController(), t = setTimeout(() => ac.abort(), 20000); try { return await fetch(url, Object.assign({ signal: ac.signal, cache: 'no-store' }, init)); } finally { clearTimeout(t); } };
+  try {
+    const res = await call({ headers: head });
+    if (res.status === 401) throw new Error('合言葉が違います。設定をやり直してください。');
+    if (res.status === 500 || res.status === 404) throw new Error('サーバー側の設定が足りないようです（URL、KV、合言葉を確認してください）。');
+    if (!res.ok) throw new Error('サーバーが応答しませんでした（HTTP ' + res.status + '）。');
+    const remote = await res.json(), rp = remote && remote.tactics && remote.tactics.prog && typeof remote.tactics.prog === 'object' ? remote.tactics.prog : null;
+    if (S.player !== p || (S.run && S.run.state !== 'done' && S.run.state !== 'end')) { SYNC.busy = false; SYNC.state = 'idle'; return syncNow(false); }
+    const norm = o => Object.assign({ sets: {}, last: {}, marks: {}, mtomb: {} }, o || {});
+    const merged = mergeTProg(S.prog, norm(rp));
+    const changed = stable(merged) !== stable(S.prog);
+    if (changed) { S.prog = merged; saveProg(true); }
+    if (!rp || stable(merged) !== stable(norm(rp))) {
+      const put = await call({ method: 'PUT', headers: Object.assign({ 'Content-Type': 'application/json' }, head), body: JSON.stringify({ app: 'repertoire-trainer', format: 2, reps: [], tactics: { prog: merged }, exported: Date.now() }) });
+      if (!put.ok) throw new Error('サーバーに保存できませんでした（HTTP ' + put.status + '）。');
+    }
+    LS.set('tt.sync.last', Date.now()); SYNC.state = 'idle';
+    if (changed && S.player === p) { const ae = document.activeElement; if (!(ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName))) render(); }
+  } catch (e) {
+    const offline = navigator.onLine === false || (e && (e.name === 'TypeError' || e.name === 'AbortError'));
+    if (offline) { SYNC.state = 'offline'; SYNC.err = ''; if (manual && navigator.onLine !== false) SYNC.err = 'サーバーに接続できませんでした。URLを確認してください。'; }
+    else { SYNC.state = 'error'; SYNC.err = e.message || String(e); }
+  }
+  SYNC.busy = false; syncStatusRefresh();
+}
+function syncSettings() {
+  const cfg = syncCfg(), f = SYNC.form;
+  const lead = '複数の端末で、タクティクスの記録を自動でそろえます。ネットにつながったときに同期し、つながらない間はそれぞれの端末で今までどおり使えます。';
+  if (cfg) {
+    return '<section class="form"><h2>端末間の同期</h2><p class="note" style="margin:0">' + lead + '</p>' +
+      '<p class="note" style="margin:0">同期先：' + esc(cfg.url) + '</p><div id="sync-status">' + syncStatusHTML() + '</div>' +
+      '<div class="row"><button class="btn primary small" data-act="syncnow">今すぐ同期</button><button class="btn small ghost" data-act="syncoff">同期をやめる</button></div></section>';
+  }
+  return '<section class="form"><h2>端末間の同期</h2><p class="note" style="margin:0">' + lead + ' レパートリー練習帳と同じURLと合言葉を入れます。</p>' +
+    '<div class="field"><label for="sync-url">サーバーのURL</label><input type="text" id="sync-url" value="' + esc(f.url) + '" placeholder="https://○○.workers.dev" autocomplete="off" autocapitalize="off"></div>' +
+    '<div class="field"><label for="sync-token">合言葉</label><input type="password" id="sync-token" value="' + esc(f.token) + '" autocomplete="off" autocapitalize="off"></div>' +
+    (SYNC.err ? '<p class="err" style="margin:0">' + esc(SYNC.err) + '</p>' : '') +
+    '<div class="row"><button class="btn primary small" data-act="syncsave">設定して同期</button></div></section>';
 }
 
 // ---- backup ----
@@ -957,7 +1040,7 @@ document.addEventListener('click', async e => {
   const el = e.target.closest('[data-act]'); if (!el) return;
   const a = el.dataset.act;
   if (a === 'sq') return onSquare(+el.dataset.sq);
-  if (a === 'player') { if (S.player === el.dataset.p) return; stopEngine(); S.player = el.dataset.p; LS.set('tt.player', S.player); S.run = null; S.tab = 'home'; loadProg(); render(); return; }
+  if (a === 'player') { if (S.player === el.dataset.p) return; stopEngine(); S.player = el.dataset.p; LS.set('tt.player', S.player); S.run = null; S.tab = 'home'; loadProg(); render(); syncNow(false); return; }
   if (a === 'tab') { stopEngine(); S.tab = el.dataset.t; S.run = null; S.notice = ''; S.confirm = null; render(); window.scrollTo(0, 0); return; }
   if (a === 'run') return startRun(el.dataset.id, el.dataset.m);
   if (a === 'next') return nextPuzzle();
@@ -970,14 +1053,14 @@ document.addEventListener('click', async e => {
   if (a === 'look') { S.look[el.dataset.k] = el.dataset.v; LS.set('rt.look', S.look); render(); return; }
   if (a === 'reload') { location.reload(); return; }
   if (a === 'mark') {
-    const id = S.run.id; if (!S.prog.marks[id]) { S.prog.marks[id] = { memo: '', created: Date.now(), done: false }; saveProg(); }
+    const id = S.run.id; if (!S.prog.marks[id]) { S.prog.marks[id] = { memo: '', created: Date.now(), u: Date.now(), done: false }; saveProg(); }
     S.medit = { id, text: S.prog.marks[id].memo || '' }; render(); return;
   }
   if (a === 'mmemo') { S.medit = { id: el.dataset.id, text: S.prog.marks[el.dataset.id].memo || '' }; render(); return; }
   if (a === 'mclose') { S.medit = null; render(); return; }
-  if (a === 'msave') { const m = S.prog.marks[S.medit.id]; if (m) m.memo = S.medit.text.trim(); S.medit = null; saveProg(); render(); return; }
-  if (a === 'mdel') { delete S.prog.marks[el.dataset.id]; S.medit = null; saveProg(); render(); return; }
-  if (a === 'mdone') { const m = S.prog.marks[el.dataset.id]; m.done = !m.done; saveProg(); render(); return; }
+  if (a === 'msave') { const m = S.prog.marks[S.medit.id]; if (m) { m.memo = S.medit.text.trim(); m.u = Date.now(); } S.medit = null; saveProg(); render(); return; }
+  if (a === 'mdel') { delete S.prog.marks[el.dataset.id]; S.prog.mtomb[el.dataset.id] = Date.now(); S.medit = null; saveProg(); render(); return; }
+  if (a === 'mdone') { const m = S.prog.marks[el.dataset.id]; m.done = !m.done; m.u = Date.now(); saveProg(); render(); return; }
   if (a === 'mopen') { S.openMark = S.openMark === el.dataset.id ? null : el.dataset.id; render(); return; }
   if (a === 'onlyopen') { S.onlyOpen = !S.onlyOpen; render(); return; }
   if (a === 'exportfile') { S.sync.err = ''; S.sync.ok = ''; try { if (await saveBackup()) S.sync.ok = '書き出しました。'; } catch (err) { S.sync.err = 'ファイルに書き出せませんでした。「コピーする」を使ってください。'; } render(); return; }
@@ -986,15 +1069,24 @@ document.addEventListener('click', async e => {
     try { await navigator.clipboard.writeText(t); S.sync.ok = 'コピーしました。メモなどに貼って保存してください。'; } catch (err) { S.sync.paste = t; S.sync.err = 'コピーできませんでした。下の欄の内容を全部選択してコピーしてください。'; }
     render(); return;
   }
+  if (a === 'syncsave') {
+    const u = SYNC.form.url.trim().replace(/\/+$/, ''), t = SYNC.form.token.trim();
+    if (!/^https:\/\/[^\s/]+/.test(u) || !t) { SYNC.err = 'URL（https:// から）と合言葉の両方を入れてください。'; render(); return; }
+    LS.set('rt.sync', { url: u, token: t }); SYNC.form = { url: '', token: '' }; SYNC.err = ''; SYNC.state = 'idle'; render(); syncNow(true); return;
+  }
+  if (a === 'syncnow') { syncNow(true); return; }
+  if (a === 'syncoff') { LS.set('rt.sync', null); LS.set('tt.sync.last', null); SYNC.err = ''; SYNC.state = 'idle'; clearTimeout(SYNC.timer); render(); return; }
   if (a === 'importtext') return runImport(S.sync.paste || '');
   if (a === 'reset') {
     if (S.confirm !== 'reset') { S.confirm = 'reset'; render(); setTimeout(() => { if (S.confirm === 'reset') { S.confirm = null; render(); } }, 4000); return; }
-    S.confirm = null; S.prog = { sets: {}, last: {}, marks: {} }; saveProg(); S.sync.ok = '記録を消しました。'; render(); return;
+    S.confirm = null; S.prog = { sets: {}, last: {}, marks: {}, mtomb: {}, resetAt: Date.now() }; saveProg(); S.sync.ok = '記録を消しました。'; render(); return;
   }
 });
 document.addEventListener('input', e => {
   if (e.target.id === 'medit-text' && S.medit) S.medit.text = e.target.value;
   if (e.target.id === 'sync-text') S.sync.paste = e.target.value;
+  if (e.target.id === 'sync-url') SYNC.form.url = e.target.value;
+  if (e.target.id === 'sync-token') SYNC.form.token = e.target.value;
 });
 document.addEventListener('change', e => {
   if (anaChange(e.target)) return;
@@ -1005,7 +1097,9 @@ document.addEventListener('change', e => {
   if (e.target.id === 'sync-file') { const f = e.target.files && e.target.files[0]; if (!f) return; const rd = new FileReader(); rd.onload = () => runImport(String(rd.result)); rd.readAsText(f); }
 });
 
-loadProg(); render();
+loadProg(); render(); syncNow(false);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') syncNow(false); });
+window.addEventListener('online', () => syncNow(false));
 fetch('puzzles.json').then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); }).then(d => {
   S.data = d; d.sets.forEach(s => s.puzzles.forEach(p => { pzById[p.id] = p; })); render();
 }).catch(err => { S.loadErr = 'ネットにつながった状態で一度開いてください。（' + err.message + '）'; render(); });
