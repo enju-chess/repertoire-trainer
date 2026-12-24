@@ -195,9 +195,10 @@ textarea { font-family: var(--font-mono); font-size: 12.5px; min-height: 140px; 
 .err { color: var(--bad); font-size: 13px; }
 .games summary { cursor: pointer; font-size: 13px; font-weight: 700; color: var(--muted); }
 .gamelist { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
-.game { display: flex; justify-content: space-between; align-items: center; gap: 10px; border-top: 1px solid var(--line); padding-top: 8px; }
+.game { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; border-top: 1px solid var(--line); padding-top: 8px; }
 .game-name { min-width: 0; display: flex; flex-direction: column; font-size: 13px; }
 .game.skipped .game-name { opacity: .5; }
+.game-note { margin: 0; flex-basis: 100%; }
 .game-ctl { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
 .check.small { font-size: 13px; font-weight: 500; }
 .check.small input { width: 18px; height: 18px; }
@@ -459,7 +460,8 @@ function buildGraph(pgn) {
     if (!nodes[k]) nodes[k] = { fen: toFen(pos), path, moves: {} };
     return k;
   };
-  const walk = (seq, pos, path, firstOrder) => {
+  let mainLen = 0;
+  const walk = (seq, pos, path, firstOrder, main) => {
     let cur = pos, p = path, prev = null;
     for (let i = 0; i < seq.length; i++) {
       const it = seq[i];
@@ -472,7 +474,7 @@ function buildGraph(pgn) {
         if (prev) for (const x of seq.slice(i)) { if (x.cal && !prev.cal) prev.cal = x.cal; if (x.csl && !prev.csl) prev.csl = x.csl; }
         return;
       }
-      it.vars.forEach((v, k) => walk(v, cur, p, k + 1));
+      it.vars.forEach((v, k) => walk(v, cur, p, k + 1, false));
       const mv = findSan(cur, it.san);
       if (!mv) { errors.push(fmtPath(p.concat([it.san]), curStart)); return; }
       const legal = legalMoves(cur);
@@ -495,6 +497,7 @@ function buildGraph(pgn) {
         if (!ex.csl && it.csl) ex.csl = it.csl;
       }
       prev = node.moves[key];
+      if (main) { (prev.trunk = prev.trunk || {})[curGame] = i; mainLen++; }
       cur = next; p = np;
     }
   };
@@ -512,7 +515,16 @@ function buildGraph(pgn) {
     const hv = k => { const v = (g.headers[k] || '').trim(); return v && v !== '?' ? v : ''; };
     const ev = hv('Event'), evTail = ev.includes(':') ? ev.slice(ev.indexOf(':') + 1).trim() : ev;
     gameInfo.push({ name: hv('White') || evTail || ev, oldName: ev, first: fmtPath(seq.slice(0, 6).map(x => x.san), pos.startPly), intro: seq.pre || '' });
-    walk(seq, pos, [], 0);
+    mainLen = 0;
+    walk(seq, pos, [], 0, true);
+    // [StartPly "n"]: the first n main-line moves are played for the user and the questions start after them
+    const gx = gameInfo[curGame], sk = Object.keys(g.headers).find(k => k.toLowerCase() === 'startply');
+    gx.mainLen = mainLen;
+    if (sk !== undefined && g.headers[sk].trim() !== '') {
+      const raw = g.headers[sk].trim(), n = /^\d+$/.test(raw) ? Number(raw) : NaN;
+      gx.startRaw = raw;
+      if (Number.isSafeInteger(n) && n <= mainLen) gx.startAt = n; else gx.startBad = true;   // bad values are ignored: practise from the start
+    }
   }
   return { nodes, roots, errors, games: games.length, gameInfo };
 }
@@ -704,16 +716,30 @@ function selGame(rep) {
   const i = data(rep).graph.gameInfo.findIndex(x => x.id === id && !x.skip);
   return i >= 0 ? i : null;
 }
-function startMoveOf(rep, gi, graph) {
-  const sm = rep.startMoves || {}, x = graph && graph.gameInfo[gi];
-  if (x && x.skip) return Infinity;                  // a game set to 練習しない never asks its moves
-  return (x && sm[x.id]) || rep.startMove || 1;
+// where a game starts asking, in order of priority:
+//  1. the setting made by hand in this app (N手目から: every move of the game before that move number is played for the user)
+//  2. [StartPly] in the PGN (only the main-line moves before it are played for the user; variations are still asked)
+//  3. from the beginning
+const manualStartOf = (rep, x) => ((x && (rep.startMoves || {})[x.id]) || rep.startMove || 0);
+function gameAsks(rep, gi, mv, ply, graph) {
+  const x = graph.gameInfo[gi];
+  if (x && x.skip) return false;                     // a game set to 練習しない never asks its moves
+  const man = manualStartOf(rep, x);
+  if (man) return Math.floor(ply / 2) + 1 >= man;
+  if (x && x.startAt && mv.trunk && mv.trunk[gi] !== undefined && mv.trunk[gi] < x.startAt) return false;
+  return true;
 }
 function isQuizStep(rep, st, ply, graph) {
   if (rep.known && rep.known[st.from + '|' + st.key]) return false;
   const mv = graph.nodes[st.from].moves[st.key];
-  const th = Math.min(...(mv.games && mv.games.length ? mv.games : [0]).map(gi => startMoveOf(rep, gi, graph)));
-  return Math.floor(ply / 2) + 1 >= th;
+  return (mv.games && mv.games.length ? mv.games : [0]).some(gi => gameAsks(rep, gi, mv, ply, graph));
+}
+const startAtLabel = x => 'PGNの指定（' + x.startAt + '手進めた局面から）';
+const hasStart = (rep, x) => !x.skip && (manualStartOf(rep, x) > 1 || (!manualStartOf(rep, x) && !!x.startAt));
+function startNote(rep, x) {
+  if (x.startBad) return '<p class="note game-note">PGNの StartPly「' + esc(x.startRaw) + '」は使えない値なので、最初から練習します。</p>';
+  if (x.startAt && manualStartOf(rep, x)) return '<p class="note game-note">PGNの指定（' + x.startAt + '手）より、ここで決めた設定を優先しています。</p>';
+  return '';
 }
 function quizKeys(rep, graph, lines) {
   const set = new Set();
@@ -1253,19 +1279,20 @@ function drillView() {
     panel + movesHTML(d) + (d.state === 'done' ? anaHTML(d) : '') + '</section>';
 }
 function moveSelect(rep, gi) {
-  const cur = startMoveOf(rep, gi, data(rep).graph);
+  const x = data(rep).graph.gameInfo[gi] || {}, man = manualStartOf(rep, x), pg = !!x.startAt;
   return '<select class="startmove" id="sm-' + rep.id + '-' + gi + '" data-id="' + rep.id + '" data-g="' + gi + '" style="width:auto">' +
-    Array.from({ length: 25 }, (_, i) => i + 1).map(n => '<option value="' + n + '"' + (cur === n ? ' selected' : '') + '>' + n + '手目から</option>').join('') + '</select>';
+    (pg ? '<option value="pgn"' + (man ? '' : ' selected') + '>' + startAtLabel(x) + '</option>' : '') +
+    Array.from({ length: 25 }, (_, i) => i + 1).map(n => '<option value="' + n + '"' + ((man || !pg) && (man || 1) === n ? ' selected' : '') + '>' + n + '手目から</option>').join('') + '</select>';
 }
 function startMoveUI(rep, g) {
   const openAttr = S.openGames === rep.id ? ' open' : '';
   const gs = g.gameInfo || [];
-  if (gs.length <= 1) return '<div class="row"><label class="note" for="sm-' + rep.id + '-0">出題開始</label>' + moveSelect(rep, 0) + '</div>';
-  const custom = gs.filter((x, i) => !x.skip && startMoveOf(rep, i, g) > 1).length, off = gs.filter(x => x.skip).length;
+  if (gs.length <= 1) return '<div class="row"><label class="note" for="sm-' + rep.id + '-0">出題開始</label>' + moveSelect(rep, 0) + '</div>' + (gs[0] ? startNote(rep, gs[0]) : '');
+  const custom = gs.filter(x => hasStart(rep, x)).length, off = gs.filter(x => x.skip).length;
   return '<details class="games"' + openAttr + ' data-id="' + rep.id + '"><summary>ゲームごとの設定（' + gs.length + 'ゲーム' + (off ? '・練習しない ' + off : '') + (custom ? '・出題開始 ' + custom + '件' : '') + '）</summary>' +
     '<p class="note" style="margin:6px 0 0">準備ができていないゲームは「練習する」を外すと、PGNに入れたまま出題から外せます。</p><div class="gamelist">' +
     gs.map((x, i) => '<div class="game' + (x.skip ? ' skipped' : '') + '"><div class="game-name">' + (x.name ? '<b>' + esc(x.name) + '</b>' : '') + '<span class="game-first">' + esc(x.first) + '</span></div>' +
-      '<div class="game-ctl"><label class="check small"><input type="checkbox" class="gameskip" data-id="' + rep.id + '" data-g="' + i + '"' + (x.skip ? '' : ' checked') + '> 練習する</label>' + (x.skip ? '' : moveSelect(rep, i)) + '</div></div>').join('') +
+      '<div class="game-ctl"><label class="check small"><input type="checkbox" class="gameskip" data-id="' + rep.id + '" data-g="' + i + '"' + (x.skip ? '' : ' checked') + '> 練習する</label>' + (x.skip ? '' : moveSelect(rep, i)) + '</div>' + (x.skip ? '' : startNote(rep, x)) + '</div>').join('') +
     '</div></details>';
 }
 function updForm(rep) {
@@ -1752,7 +1779,8 @@ document.addEventListener('change', e => {
   if (e.target.classList && e.target.classList.contains('startmove')) {
     const rep = curRep(e.target.dataset.id); if (!rep) return;
     const gx = data(rep).graph.gameInfo[+e.target.dataset.g];
-    rep.startMoves = rep.startMoves || {}; rep.startMoves[gx ? gx.id : '0'] = +e.target.value;
+    rep.startMoves = rep.startMoves || {};
+    if (e.target.value === 'pgn') delete rep.startMoves[gx ? gx.id : '0']; else rep.startMoves[gx ? gx.id : '0'] = +e.target.value;
     S.openGames = rep.id; rep.updated = Date.now(); render();
     putRep(S.player, rep).catch(err => { S.notice = '保存できませんでした（' + (err.code || err.message) + '）'; render(); });
     return;
